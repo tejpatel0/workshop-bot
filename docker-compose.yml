@@ -1,0 +1,18 @@
+services:
+  workshop-bot:
+    build: .
+    container_name: workshop-bot
+    ports:
+      - "127.0.0.1:8001:8001"
+    env_file:
+      - .env
+    environment:
+      OMLX_BASE_URL: http://host.docker.internal:8000
+      MANUALS_DIR: /app/manuals
+      MANUAL_DB_PATH: /app/data/manual_index.sqlite3
+    volumes:
+      - ./manuals:/app/manuals:ro
+      - ./data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

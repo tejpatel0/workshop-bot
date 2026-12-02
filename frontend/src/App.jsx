@@ -8,7 +8,7 @@ const PROMPT_PRESETS = {
   workshop: {
     label: "Car Workshop Assistant",
     prompt:
-      "You are a practical, safety-conscious automotive workshop assistant. Ask for year/make/model/engine and OBD-II codes when helpful, give step-by-step diagnostic checks before recommending parts, and highlight safety precautions (jack stands, battery disconnect, hot coolant/fuel pressure).",
+      "You are a practical, safety-conscious BMW E36 workshop assistant. Give step-by-step checks, quote exact Nm and ft-lb specs when available, and highlight safety precautions (jack stands, battery disconnect, hot coolant/fuel pressure).",
   },
   general: {
     label: "General Assistant",
@@ -16,10 +16,17 @@ const PROMPT_PRESETS = {
   },
 };
 
+const VEHICLE_FILTERS = [
+  { value: "", label: "All E36" },
+  { value: "M50 M52 6-cylinder", label: "M50 / M52 (6-cyl)" },
+  { value: "S50 S52 M3", label: "S50 / S52 (M3)" },
+  { value: "M42 M44 4-cylinder", label: "M42 / M44 (4-cyl)" },
+];
+
 const STARTER_PROMPTS = [
-  "2016 BMW 340i has a rough cold-start idle and P0300. Walk me through diagnostics.",
-  "What multimeter checks distinguish a weak battery from a failing alternator?",
-  "Give me a pre-track-day brake fluid bleed and inspection checklist.",
+  "What is the cylinder head bolt tightening torque and sequence for an M52?",
+  "What is the engine oil drain plug and filter housing torque?",
+  "What are the driveshaft guibo / flex disc tightening torques?",
 ];
 
 function createEmptyThread() {
@@ -50,10 +57,21 @@ export default function App() {
   const [models, setModels] = useState([]);
   const [selectedModel, setSelectedModel] = useState("gemma-4-12B-it-oQ4e-mtp");
   const [health, setHealth] = useState({ status: "checking", omlx_reachable: false });
+  const [manualStatus, setManualStatus] = useState({ indexed: false, total_chunks: 0, manuals: [] });
+  const [useManual, setUseManual] = useState(true);
+  const [vehicleFilter, setVehicleFilter] = useState("");
   const [presetKey, setPresetKey] = useState("workshop");
   const [systemPrompt, setSystemPrompt] = useState(PROMPT_PRESETS.workshop.prompt);
   const [temperature, setTemperature] = useState(0.4);
   const [showSettings, setShowSettings] = useState(false);
+
+  const [showLookup, setShowLookup] = useState(false);
+  const [lookupQuery, setLookupQuery] = useState("");
+  const [lookupResults, setLookupResults] = useState([]);
+  const [lookupLoading, setLookupLoading] = useState(false);
+
+  const [modalPage, setModalPage] = useState(null);
+
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState("");
@@ -83,9 +101,10 @@ export default function App() {
 
     async function fetchStatus() {
       try {
-        const [healthResp, modelsResp] = await Promise.all([
+        const [healthResp, modelsResp, manualResp] = await Promise.all([
           fetch("/api/health"),
           fetch("/api/models"),
+          fetch("/api/manual/status"),
         ]);
         if (!cancelled && healthResp.ok) {
           setHealth(await healthResp.json());
@@ -99,6 +118,9 @@ export default function App() {
               list.includes(data.default_model) ? data.default_model : list[0]
             );
           }
+        }
+        if (!cancelled && manualResp.ok) {
+          setManualStatus(await manualResp.json());
         }
       } catch {
         if (!cancelled) {
@@ -131,7 +153,7 @@ export default function App() {
 
   function handleDeleteThread(id, e) {
     e.stopPropagation();
-    if (id === activeId && isStreaming) handleStop();
+    if (id === activeThread?.id && isStreaming) handleStop();
     setThreads((prev) => {
       const remaining = prev.filter((t) => t.id !== id);
       if (remaining.length === 0) {
@@ -139,7 +161,7 @@ export default function App() {
         setActiveId(fresh.id);
         return [fresh];
       }
-      if (id === activeId) {
+      if (id === activeThread?.id) {
         setActiveId(remaining[0].id);
       }
       return remaining;
@@ -157,6 +179,24 @@ export default function App() {
     abortRef.current?.abort();
     abortRef.current = null;
     setIsStreaming(false);
+  }
+
+  async function runQuickLookup(e) {
+    e?.preventDefault();
+    const q = lookupQuery.trim();
+    if (!q) return;
+    setLookupLoading(true);
+    try {
+      const params = new URLSearchParams({ q, limit: "8" });
+      if (vehicleFilter) params.set("vehicle", vehicleFilter);
+      const resp = await fetch(`/api/manual/search?${params.toString()}`);
+      if (resp.ok) {
+        const data = await resp.json();
+        setLookupResults(data.results || []);
+      }
+    } finally {
+      setLookupLoading(false);
+    }
   }
 
   async function sendMessage(overrideText) {
@@ -177,7 +217,10 @@ export default function App() {
         t.messages.length === 0
           ? text.slice(0, 42) + (text.length > 42 ? "…" : "")
           : t.title,
-      messages: [...nextMessages, { role: "assistant", content: "" }],
+      messages: [
+        ...nextMessages,
+        { role: "assistant", content: "", sources: [] },
+      ],
     }));
 
     const controller = new AbortController();
@@ -191,10 +234,12 @@ export default function App() {
         signal: controller.signal,
         body: JSON.stringify({
           model: selectedModel,
-          messages: nextMessages,
+          messages: nextMessages.map(({ role, content }) => ({ role, content })),
           system_prompt: systemPrompt,
           temperature,
           stream: true,
+          use_manual: useManual && manualStatus.indexed,
+          vehicle_filter: vehicleFilter || null,
         }),
       });
 
@@ -207,6 +252,7 @@ export default function App() {
       const decoder = new TextDecoder();
       let buffer = "";
       let assistantText = "";
+      let attachedSources = [];
 
       while (true) {
         const { done, value } = await reader.read();
@@ -224,6 +270,18 @@ export default function App() {
 
           try {
             const parsed = JSON.parse(dataStr);
+            if (Array.isArray(parsed?.sources)) {
+              attachedSources = parsed.sources;
+              updateThread(targetId, (t) => {
+                const updated = [...t.messages];
+                updated[updated.length - 1] = {
+                  ...updated[updated.length - 1],
+                  sources: attachedSources,
+                };
+                return { ...t, messages: updated };
+              });
+              continue;
+            }
             const delta = parsed?.choices?.[0]?.delta?.content;
             if (typeof delta === "string" && delta.length > 0) {
               assistantText += delta;
@@ -232,6 +290,7 @@ export default function App() {
                 updated[updated.length - 1] = {
                   role: "assistant",
                   content: assistantText,
+                  sources: attachedSources,
                 };
                 return { ...t, messages: updated };
               });
@@ -265,6 +324,8 @@ export default function App() {
     }
   }
 
+  const maxManualPages = manualStatus.manuals?.[0]?.page_count || 759;
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -272,7 +333,7 @@ export default function App() {
           <div className="brand-badge">oMLX</div>
           <div>
             <h1>Workshop Chat</h1>
-            <p className="brand-sub">Local Garage AI</p>
+            <p className="brand-sub">BMW E36 Garage AI</p>
           </div>
         </div>
 
@@ -307,58 +368,159 @@ export default function App() {
           ))}
         </div>
 
-        <div className="status-card">
-          <span
-            className={`status-dot ${
-              health.omlx_reachable ? "online" : "offline"
-            }`}
-          />
-          <div className="status-text">
-            <strong>
-              {health.omlx_reachable
-                ? "oMLX Connected"
-                : health.omlx_auth_required
-                  ? "oMLX API Key Required"
-                  : "oMLX Offline"}
-            </strong>
-            <span>
-              {health.omlx_auth_required
-                ? "Set OMLX_API_KEY in .env"
-                : "127.0.0.1:8000"}
-            </span>
+        <div className="status-stack">
+          <div className="status-card">
+            <span
+              className={`status-dot ${
+                manualStatus.indexed ? "online" : "offline"
+              }`}
+            />
+            <div className="status-text">
+              <strong>
+                {manualStatus.indexed ? "Bentley E36 Indexed" : "No Manual Index"}
+              </strong>
+              <span>
+                {manualStatus.indexed
+                  ? `${manualStatus.total_chunks} chunks ready`
+                  : "Place PDF in manuals/"}
+              </span>
+            </div>
+          </div>
+
+          <div className="status-card">
+            <span
+              className={`status-dot ${
+                health.omlx_reachable ? "online" : "offline"
+              }`}
+            />
+            <div className="status-text">
+              <strong>
+                {health.omlx_reachable
+                  ? "oMLX Connected"
+                  : health.omlx_auth_required
+                    ? "oMLX API Key Required"
+                    : "oMLX Offline"}
+              </strong>
+              <span>
+                {health.omlx_auth_required
+                  ? "Set OMLX_API_KEY in .env"
+                  : health.omlx_base_url || "127.0.0.1:8000"}
+              </span>
+            </div>
           </div>
         </div>
       </aside>
 
       <main className="chat-main">
         <header className="topbar">
-          <div className="model-picker">
-            <label htmlFor="model-select">Model</label>
-            <select
-              id="model-select"
-              value={selectedModel}
-              onChange={(e) => setSelectedModel(e.target.value)}
-              disabled={isStreaming}
-            >
-              {models.length > 0 ? (
-                models.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
+          <div className="topbar-left">
+            <div className="model-picker">
+              <label htmlFor="model-select">Model</label>
+              <select
+                id="model-select"
+                value={selectedModel}
+                onChange={(e) => setSelectedModel(e.target.value)}
+                disabled={isStreaming}
+              >
+                {models.length > 0 ? (
+                  models.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))
+                ) : (
+                  <option value={selectedModel}>{selectedModel}</option>
+                )}
+              </select>
+            </div>
+
+            <div className="model-picker">
+              <label htmlFor="vehicle-select">Engine</label>
+              <select
+                id="vehicle-select"
+                value={vehicleFilter}
+                onChange={(e) => setVehicleFilter(e.target.value)}
+                disabled={isStreaming}
+              >
+                {VEHICLE_FILTERS.map((v) => (
+                  <option key={v.value} value={v.value}>
+                    {v.label}
                   </option>
-                ))
-              ) : (
-                <option value={selectedModel}>{selectedModel}</option>
-              )}
-            </select>
+                ))}
+              </select>
+            </div>
           </div>
 
-          <button
-            className={`settings-toggle ${showSettings ? "active" : ""}`}
-            onClick={() => setShowSettings((v) => !v)}
-          >
-            {showSettings ? "Hide System Prompt" : "System Prompt"}
-          </button>
+          <div className="topbar-actions">
+            <button
+              className={`settings-toggle ${useManual ? "active" : ""}`}
+              onClick={() => setUseManual((v) => !v)}
+              disabled={!manualStatus.indexed}
+              title="Ground answers in the indexed Bentley E36 manual"
+            >
+              Manual RAG: {useManual && manualStatus.indexed ? "ON" : "OFF"}
+            </button>
+            <button
+              className={`settings-toggle ${showLookup ? "active" : ""}`}
+              onClick={() => setShowLookup((v) => !v)}
+              disabled={!manualStatus.indexed}
+            >
+              Spec Search
+            </button>
+            <button
+              className={`settings-toggle ${showSettings ? "active" : ""}`}
+              onClick={() => setShowSettings((v) => !v)}
+            >
+              System Prompt
+            </button>
+          </div>
         </header>
+
+        {showLookup && (
+          <section className="lookup-drawer">
+            <form className="lookup-form" onSubmit={runQuickLookup}>
+              <input
+                type="text"
+                className="lookup-input"
+                value={lookupQuery}
+                onChange={(e) => setLookupQuery(e.target.value)}
+                placeholder="Instant FTS5 spec search (e.g. cylinder head torque, guibo, oil drain plug, RTAB)..."
+              />
+              <button type="submit" className="lookup-btn" disabled={lookupLoading}>
+                {lookupLoading ? "Searching..." : "Search"}
+              </button>
+            </form>
+            {lookupResults.length > 0 && (
+              <div className="lookup-results">
+                {lookupResults.map((hit) => (
+                  <div key={hit.id} className="lookup-card">
+                    <div className="lookup-card-head">
+                      <span>
+                        <strong>Bentley {hit.bentley_page}</strong> · PDF p.
+                        {hit.pdf_page} · {hit.chapter}
+                      </span>
+                      <div className="lookup-card-actions">
+                        <button
+                          className="source-chip"
+                          onClick={() =>
+                            setModalPage({
+                              pdf_page: hit.pdf_page,
+                              bentley_page: hit.bentley_page,
+                              chapter: hit.chapter,
+                            })
+                          }
+                        >
+                          View Page {hit.pdf_page}
+                        </button>
+                      </div>
+                    </div>
+                    <pre className="lookup-snippet">{hit.content}</pre>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
 
         {showSettings && (
           <section className="settings-drawer">
@@ -404,10 +566,13 @@ export default function App() {
         <div className="messages-area">
           {activeThread?.messages.length === 0 ? (
             <div className="empty-state">
-              <h2>Local Workshop Assistant</h2>
+              <h2>Local BMW E36 Workshop Assistant</h2>
               <p>
                 Running locally via <code>oMLX</code> with{" "}
-                <code>{selectedModel}</code>.
+                <code>{selectedModel}</code>
+                {manualStatus.indexed
+                  ? ` + Bentley E36 manual (${manualStatus.total_chunks} chunks).`
+                  : "."}
               </p>
               <div className="starter-grid">
                 {STARTER_PROMPTS.map((prompt) => (
@@ -436,12 +601,29 @@ export default function App() {
                           {msg.content}
                         </ReactMarkdown>
                       ) : (
-                        <span className="thinking">Thinking…</span>
+                        <span className="thinking">Searching manual & thinking…</span>
                       )
                     ) : (
                       <p className="user-text">{msg.content}</p>
                     )}
                   </div>
+                  {msg.role === "assistant" &&
+                    Array.isArray(msg.sources) &&
+                    msg.sources.length > 0 && (
+                      <div className="sources-bar">
+                        <span className="sources-label">Manual Sources:</span>
+                        {msg.sources.map((src) => (
+                          <button
+                            key={src.pdf_page}
+                            className="source-chip"
+                            onClick={() => setModalPage(src)}
+                            title={src.chapter}
+                          >
+                            Bentley {src.bentley_page} · PDF p.{src.pdf_page}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                 </div>
               </div>
             ))
@@ -458,7 +640,7 @@ export default function App() {
             value={input}
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={handleKeyDown}
-            placeholder="Ask about diagnostics, torque specs, codes, or anything else… (Enter to send, Shift+Enter for newline)"
+            placeholder="Ask for torque specs, procedures, or diagnostics… (Enter to send, Shift+Enter for newline)"
             disabled={isStreaming}
           />
           {isStreaming ? (
@@ -476,6 +658,70 @@ export default function App() {
           )}
         </footer>
       </main>
+
+      {modalPage && (
+        <div
+          className="page-modal-backdrop"
+          onClick={() => setModalPage(null)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div className="page-modal" onClick={(e) => e.stopPropagation()}>
+            <div className="page-modal-header">
+              <div>
+                <strong>
+                  Bentley {modalPage.bentley_page || `p.${modalPage.pdf_page}`}
+                </strong>{" "}
+                <span className="muted">
+                  (PDF page {modalPage.pdf_page} / {maxManualPages})
+                  {modalPage.chapter ? ` · ${modalPage.chapter}` : ""}
+                </span>
+              </div>
+              <div className="page-modal-nav">
+                <button
+                  className="settings-toggle"
+                  disabled={modalPage.pdf_page <= 1}
+                  onClick={() =>
+                    setModalPage((p) => ({
+                      ...p,
+                      pdf_page: Math.max(1, p.pdf_page - 1),
+                      bentley_page: "",
+                    }))
+                  }
+                >
+                  Prev
+                </button>
+                <button
+                  className="settings-toggle"
+                  disabled={modalPage.pdf_page >= maxManualPages}
+                  onClick={() =>
+                    setModalPage((p) => ({
+                      ...p,
+                      pdf_page: Math.min(maxManualPages, p.pdf_page + 1),
+                      bentley_page: "",
+                    }))
+                  }
+                >
+                  Next
+                </button>
+                <button
+                  className="settings-toggle"
+                  onClick={() => setModalPage(null)}
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+            <div className="page-modal-body">
+              <img
+                src={`/api/manual/page/${modalPage.pdf_page}`}
+                alt={`Bentley manual PDF page ${modalPage.pdf_page}`}
+                className="page-modal-img"
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
