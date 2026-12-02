@@ -10,6 +10,8 @@ services:
       OMLX_BASE_URL: http://host.docker.internal:8000
       MANUALS_DIR: /app/manuals
       MANUAL_DB_PATH: /app/data/manual_index.sqlite3
+      FASTEMBED_CACHE_PATH: /app/data/fastembed_cache
+      WORKSHOP_NOTES_PATH: /app/data/workshop_notes.md
     volumes:
       - ./manuals:/app/manuals:ro
       - ./data:/app/data

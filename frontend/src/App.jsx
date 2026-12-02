@@ -70,6 +70,11 @@ export default function App() {
   const [lookupResults, setLookupResults] = useState([]);
   const [lookupLoading, setLookupLoading] = useState(false);
 
+  const [showNotes, setShowNotes] = useState(false);
+  const [shopNotes, setShopNotes] = useState("");
+  const [notesSaving, setNotesSaving] = useState(false);
+  const [notesSavedMsg, setNotesSavedMsg] = useState("");
+
   const [modalPage, setModalPage] = useState(null);
 
   const [input, setInput] = useState("");
@@ -130,6 +135,14 @@ export default function App() {
     }
 
     fetchStatus();
+    fetch("/api/notes")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data.content === "string") {
+          setShopNotes(data.content);
+        }
+      })
+      .catch(() => {});
     const timer = setInterval(fetchStatus, 15000);
     return () => {
       cancelled = true;
@@ -179,6 +192,24 @@ export default function App() {
     abortRef.current?.abort();
     abortRef.current = null;
     setIsStreaming(false);
+  }
+
+  async function handleSaveNotes() {
+    setNotesSaving(true);
+    setNotesSavedMsg("");
+    try {
+      const resp = await fetch("/api/notes", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content: shopNotes }),
+      });
+      if (resp.ok) {
+        setNotesSavedMsg("Saved to data/workshop_notes.md");
+        setTimeout(() => setNotesSavedMsg(""), 3000);
+      }
+    } finally {
+      setNotesSaving(false);
+    }
   }
 
   async function runQuickLookup(e) {
@@ -381,7 +412,7 @@ export default function App() {
               </strong>
               <span>
                 {manualStatus.indexed
-                  ? `${manualStatus.total_chunks} chunks ready`
+                  ? `${manualStatus.total_chunks} chunks${manualStatus.has_embeddings ? " · Hybrid" : ""}`
                   : "Place PDF in manuals/"}
               </span>
             </div>
@@ -468,6 +499,13 @@ export default function App() {
               Spec Search
             </button>
             <button
+              className={`settings-toggle ${showNotes ? "active" : ""}`}
+              onClick={() => setShowNotes((v) => !v)}
+              title="Edit persistent BMW / garage rules and notes"
+            >
+              Shop Notes
+            </button>
+            <button
               className={`settings-toggle ${showSettings ? "active" : ""}`}
               onClick={() => setShowSettings((v) => !v)}
             >
@@ -519,6 +557,33 @@ export default function App() {
                 ))}
               </div>
             )}
+          </section>
+        )}
+
+        {showNotes && (
+          <section className="settings-drawer">
+            <div className="settings-row">
+              <strong>Shop Notes & BMW E36 Playbook</strong>
+              <div className="topbar-actions">
+                {notesSavedMsg && (
+                  <span className="notes-saved">{notesSavedMsg}</span>
+                )}
+                <button
+                  className="lookup-btn"
+                  onClick={handleSaveNotes}
+                  disabled={notesSaving}
+                >
+                  {notesSaving ? "Saving..." : "Save Notes"}
+                </button>
+              </div>
+            </div>
+            <textarea
+              className="system-textarea"
+              rows={5}
+              value={shopNotes}
+              onChange={(e) => setShopNotes(e.target.value)}
+              placeholder="Add family garage tips, tool sizes, car quirks, or E36 notes..."
+            />
           </section>
         )}
 

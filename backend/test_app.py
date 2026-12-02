@@ -60,11 +60,13 @@ def test_clean_page_text_compacts_leaders_and_fixes_units() -> None:
     raw = (
         "Tightening Torques\n"
         "Stage 1 . . . . . . . . 30 Nm (22 ft-Ib)\n"
+        "M12 . . . 72 Nm (53ft-Ib)\n"
         "Re-\ninstall bolt.\n"
         ".\n"
     )
     cleaned = clean_page_text(raw)
     assert "ft-lb" in cleaned
+    assert "53 ft-lb" in cleaned
     assert "ft-Ib" not in cleaned
     assert ". . ." not in cleaned
     assert "Reinstall bolt." in cleaned
@@ -73,6 +75,8 @@ def test_clean_page_text_compacts_leaders_and_fixes_units() -> None:
 def test_extract_bentley_page_normalizes_spaces() -> None:
     assert extract_bentley_page("020- 1 0\nMAINTENANCE", "020 Maintenance") == "020-10"
     assert extract_bentley_page("113-7\nCYLINDER", "113 Cylinder Head") == "113-7"
+    mid = ("x " * 300) + "\nMANUAL TRANSMISSION\n230-7\n"
+    assert extract_bentley_page(mid, "230 Manual Transmission") == "230-7"
 
 
 def test_health_ok(monkeypatch) -> None:
@@ -117,10 +121,12 @@ def test_list_models(monkeypatch) -> None:
 
 def test_manual_search_and_rag_chat(monkeypatch, tmp_path: Path) -> None:
     db_path = tmp_path / "manual_index.sqlite3"
+    notes_path = tmp_path / "workshop_notes.md"
     _create_sample_db(db_path)
     monkeypatch.setattr(backend_app, "DEFAULT_DB_PATH", db_path)
+    monkeypatch.setattr(backend_app, "DEFAULT_NOTES_PATH", notes_path)
 
-    hits = search_manual("oil drain plug torque", db_path=db_path)
+    hits = search_manual("oil drain plug torque", db_path=db_path, use_semantic=False)
     assert hits and hits[0]["bentley_page"] == "020-10"
 
     captured: Dict[str, Any] = {}
@@ -161,13 +167,20 @@ def test_manual_search_and_rag_chat(monkeypatch, tmp_path: Path) -> None:
     )
     assert chat_resp.status_code == 200
     assert "020-10" in captured["payload"]["messages"][0]["content"]
+    assert "GARAGE SHOP NOTES" in captured["payload"]["messages"][0]["content"]
     assert chat_resp.json()["sources"][0]["bentley_page"] == "020-10"
+
+    notes_resp = client.put("/api/notes", json={"content": "- Always check E-Torx socket size."})
+    assert notes_resp.status_code == 200
+    assert "E-Torx" in client.get("/api/notes").json()["content"]
 
 
 def test_chat_streaming_sse_emits_sources(monkeypatch, tmp_path: Path) -> None:
     db_path = tmp_path / "manual_index.sqlite3"
+    notes_path = tmp_path / "workshop_notes.md"
     _create_sample_db(db_path)
     monkeypatch.setattr(backend_app, "DEFAULT_DB_PATH", db_path)
+    monkeypatch.setattr(backend_app, "DEFAULT_NOTES_PATH", notes_path)
 
     sse_payload = (
         b'data: {"choices":[{"delta":{"content":"25 Nm"}}]}\n\n'
