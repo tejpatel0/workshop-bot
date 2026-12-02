@@ -367,6 +367,11 @@ body,
   color: var(--muted);
 }
 
+.notes-saved {
+  font-size: 12px;
+  color: var(--ok);
+}
+
 .system-textarea {
   width: 100%;
   background: var(--bg);

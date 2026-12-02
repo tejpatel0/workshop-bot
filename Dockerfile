@@ -11,7 +11,9 @@ WORKDIR /app/backend
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     MANUALS_DIR=/app/manuals \
-    MANUAL_DB_PATH=/app/data/manual_index.sqlite3
+    MANUAL_DB_PATH=/app/data/manual_index.sqlite3 \
+    FASTEMBED_CACHE_PATH=/app/data/fastembed_cache \
+    WORKSHOP_NOTES_PATH=/app/data/workshop_notes.md
 
 COPY backend/requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
