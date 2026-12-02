@@ -1,16 +1,23 @@
 from __future__ import annotations
 
+import json
 import os
+import sqlite3
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
+import fitz
 import httpx
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+from ingest import DEFAULT_DB_PATH, DEFAULT_MANUALS_DIR, ensure_manuals_indexed
+from rag import build_rag_system_prompt, get_manual_status, search_manual
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
@@ -34,12 +41,21 @@ class ChatRequest(BaseModel):
     model: Optional[str] = None
     messages: List[ChatMessage]
     system_prompt: Optional[str] = None
-    temperature: float = Field(default=0.7, ge=0.0, le=2.0)
+    temperature: float = Field(default=0.4, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=2048, ge=1, le=32768)
     stream: bool = True
+    use_manual: bool = True
+    vehicle_filter: Optional[str] = None
 
 
-app = FastAPI(title="Workshop Chat API", version="0.1.0")
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Ensure any PDFs in manuals/ are indexed on startup."""
+    ensure_manuals_indexed(manuals_dir=DEFAULT_MANUALS_DIR, db_path=DEFAULT_DB_PATH)
+    yield
+
+
+app = FastAPI(title="Workshop Chat API", version="0.2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -75,6 +91,49 @@ def _build_upstream_messages(
 def _create_http_client(timeout: Optional[float] = 10.0) -> httpx.AsyncClient:
     """Create an async HTTP client configured for oMLX."""
     return httpx.AsyncClient(base_url=OMLX_BASE_URL, timeout=timeout)
+
+
+def _format_sources(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Convert retrieved RAG chunks into compact UI citation metadata."""
+    return [
+        {
+            "pdf_page": h["pdf_page"],
+            "bentley_page": h["bentley_page"],
+            "chapter": h["chapter"],
+            "has_torque": h["has_torque"],
+            "snippet": h["content"][:320],
+        }
+        for h in hits
+    ]
+
+
+def _resolve_manual_pdf_path(manual_id: Optional[int] = None) -> Optional[Path]:
+    """Look up the PDF path from the SQLite index or fallback to manuals/."""
+    if DEFAULT_DB_PATH.is_file():
+        conn = sqlite3.connect(str(DEFAULT_DB_PATH))
+        try:
+            if manual_id is not None:
+                row = conn.execute(
+                    "SELECT filename, path FROM manuals WHERE id = ?", (manual_id,)
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT filename, path FROM manuals ORDER BY id LIMIT 1"
+                ).fetchone()
+            if row:
+                in_manuals = DEFAULT_MANUALS_DIR / row[0]
+                if in_manuals.is_file():
+                    return in_manuals
+                if Path(row[1]).is_file():
+                    return Path(row[1])
+        finally:
+            conn.close()
+
+    if DEFAULT_MANUALS_DIR.exists():
+        pdfs = sorted(DEFAULT_MANUALS_DIR.glob("*.pdf"))
+        if pdfs:
+            return pdfs[0]
+    return None
 
 
 @app.get("/api/health")
@@ -124,15 +183,85 @@ async def list_models() -> Dict[str, Any]:
     }
 
 
+@app.get("/api/manual/status")
+async def manual_status() -> Dict[str, Any]:
+    """Return indexing status and metadata for loaded service manuals."""
+    return get_manual_status(db_path=DEFAULT_DB_PATH)
+
+
+@app.get("/api/manual/search")
+async def manual_search(
+    q: str = Query(..., min_length=1),
+    vehicle: Optional[str] = Query(default=None),
+    limit: int = Query(default=8, ge=1, le=20),
+) -> Dict[str, Any]:
+    """Fast direct FTS5 search over indexed service manuals."""
+    results = search_manual(
+        query=q,
+        limit=limit,
+        vehicle_filter=vehicle,
+        db_path=DEFAULT_DB_PATH,
+        max_chars=16000,
+    )
+    return {"query": q, "results": results}
+
+
+@app.get("/api/manual/page/{page_num}")
+async def manual_page_image(
+    page_num: int, manual_id: Optional[int] = Query(default=None)
+) -> Response:
+    """Render a 1-based PDF page as a PNG image for visual spec verification."""
+    pdf_path = _resolve_manual_pdf_path(manual_id)
+    if pdf_path is None:
+        raise HTTPException(status_code=404, detail="No manual PDF available")
+
+    doc = fitz.open(str(pdf_path))
+    try:
+        if page_num < 1 or page_num > len(doc):
+            raise HTTPException(
+                status_code=404,
+                detail=f"Page {page_num} out of range (1..{len(doc)})",
+            )
+        page = doc[page_num - 1]
+        pix = page.get_pixmap(matrix=fitz.Matrix(2.0, 2.0), alpha=False)
+        png_bytes = pix.tobytes("png")
+    finally:
+        doc.close()
+
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=3600"},
+    )
+
+
 @app.post("/api/chat")
 async def chat(body: ChatRequest, request: Request) -> Any:
-    """Proxy chat completions to oMLX with optional SSE streaming."""
+    """Proxy chat completions to oMLX with optional Bentley RAG grounding."""
     if not body.messages:
         raise HTTPException(status_code=400, detail="messages must not be empty")
 
+    hits: List[Dict[str, Any]] = []
+    effective_system = body.system_prompt
+    if body.use_manual:
+        last_user = next(
+            (m.content for m in reversed(body.messages) if m.role == "user"), ""
+        )
+        if last_user.strip():
+            hits = search_manual(
+                query=last_user,
+                limit=4,
+                vehicle_filter=body.vehicle_filter,
+                db_path=DEFAULT_DB_PATH,
+            )
+        effective_system = build_rag_system_prompt(
+            body.system_prompt, hits, vehicle_filter=body.vehicle_filter
+        )
+
+    sources = _format_sources(hits)
     upstream_payload: Dict[str, Any] = {
         "model": body.model or OMLX_DEFAULT_MODEL,
-        "messages": _build_upstream_messages(body.messages, body.system_prompt),
+        "messages": _build_upstream_messages(body.messages, effective_system),
         "temperature": body.temperature,
         "stream": body.stream,
     }
@@ -140,7 +269,6 @@ async def chat(body: ChatRequest, request: Request) -> Any:
         upstream_payload["max_tokens"] = body.max_tokens
 
     if body.stream:
-        # Validate upstream connection before returning StreamingResponse so errors map cleanly.
         timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
         client = _create_http_client(timeout=timeout)
         try:
@@ -168,6 +296,8 @@ async def chat(body: ChatRequest, request: Request) -> Any:
 
         async def event_generator() -> AsyncIterator[bytes]:
             try:
+                if sources:
+                    yield f"data: {json.dumps({'sources': sources})}\n\n".encode("utf-8")
                 async for chunk in upstream_resp.aiter_bytes():
                     if await request.is_disconnected():
                         break
@@ -203,7 +333,9 @@ async def chat(body: ChatRequest, request: Request) -> Any:
             status_code=resp.status_code,
             detail=f"oMLX error: {resp.text}",
         )
-    return resp.json()
+    data = resp.json()
+    data["sources"] = sources
+    return data
 
 
 if FRONTEND_DIST.exists():
