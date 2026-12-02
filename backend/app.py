@@ -17,7 +17,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from ingest import DEFAULT_DB_PATH, DEFAULT_MANUALS_DIR, ensure_manuals_indexed
-from rag import build_rag_system_prompt, get_manual_status, search_manual
+from rag import (
+    DEFAULT_NOTES_PATH,
+    build_rag_system_prompt,
+    get_manual_status,
+    load_shop_notes,
+    save_shop_notes,
+    search_manual,
+)
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(ROOT_DIR / ".env")
@@ -46,6 +53,12 @@ class ChatRequest(BaseModel):
     stream: bool = True
     use_manual: bool = True
     vehicle_filter: Optional[str] = None
+
+
+class ShopNotesPayload(BaseModel):
+    """Editable persistent shop notes / BMW playbook."""
+
+    content: str
 
 
 @asynccontextmanager
@@ -235,14 +248,27 @@ async def manual_page_image(
     )
 
 
+@app.get("/api/notes")
+async def get_notes() -> Dict[str, str]:
+    """Return the persistent garage / BMW shop playbook notes."""
+    return {"content": load_shop_notes(DEFAULT_NOTES_PATH)}
+
+
+@app.put("/api/notes")
+async def update_notes(body: ShopNotesPayload) -> Dict[str, str]:
+    """Save updated garage / BMW shop playbook notes."""
+    saved = save_shop_notes(body.content, DEFAULT_NOTES_PATH)
+    return {"status": "saved", "content": saved}
+
+
 @app.post("/api/chat")
 async def chat(body: ChatRequest, request: Request) -> Any:
     """Proxy chat completions to oMLX with optional Bentley RAG grounding."""
     if not body.messages:
         raise HTTPException(status_code=400, detail="messages must not be empty")
 
+    shop_notes = load_shop_notes(DEFAULT_NOTES_PATH)
     hits: List[Dict[str, Any]] = []
-    effective_system = body.system_prompt
     if body.use_manual:
         last_user = next(
             (m.content for m in reversed(body.messages) if m.role == "user"), ""
@@ -255,7 +281,17 @@ async def chat(body: ChatRequest, request: Request) -> Any:
                 db_path=DEFAULT_DB_PATH,
             )
         effective_system = build_rag_system_prompt(
-            body.system_prompt, hits, vehicle_filter=body.vehicle_filter
+            body.system_prompt,
+            hits,
+            vehicle_filter=body.vehicle_filter,
+            shop_notes=shop_notes,
+        )
+    else:
+        effective_system = build_rag_system_prompt(
+            body.system_prompt,
+            [],
+            vehicle_filter=body.vehicle_filter,
+            shop_notes=shop_notes,
         )
 
     sources = _format_sources(hits)

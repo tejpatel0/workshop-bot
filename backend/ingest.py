@@ -9,12 +9,17 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import fitz
+import numpy as np
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_MANUALS_DIR = Path(os.getenv("MANUALS_DIR", str(ROOT_DIR / "manuals")))
 DEFAULT_DB_PATH = Path(
     os.getenv("MANUAL_DB_PATH", str(ROOT_DIR / "data" / "manual_index.sqlite3"))
 )
+DEFAULT_EMBED_CACHE = Path(
+    os.getenv("FASTEMBED_CACHE_PATH", str(ROOT_DIR / "data" / "fastembed_cache"))
+)
+EMBED_MODEL_NAME = os.getenv("EMBED_MODEL_NAME", "BAAI/bge-small-en-v1.5")
 
 _LEADER_DOTS_RE = re.compile(r"(?:\s*\.\s*){3,}")
 _HYPHEN_WRAP_RE = re.compile(r"([A-Za-z]{2,})-\s*\n\s*([a-z]{2,})")
@@ -27,6 +32,22 @@ _TORQUE_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 
+_EMBEDDER = None
+
+
+def get_embedder():
+    """Lazily initialize and cache the CPU-only FastEmbed model."""
+    global _EMBEDDER
+    if _EMBEDDER is None:
+        from fastembed import TextEmbedding
+
+        DEFAULT_EMBED_CACHE.mkdir(parents=True, exist_ok=True)
+        _EMBEDDER = TextEmbedding(
+            model_name=EMBED_MODEL_NAME,
+            cache_dir=str(DEFAULT_EMBED_CACHE),
+        )
+    return _EMBEDDER
+
 
 def clean_page_text(raw_text: str) -> str:
     """Normalize OCR noise and collapse leader dots to keep chunks compact."""
@@ -34,9 +55,11 @@ def clean_page_text(raw_text: str) -> str:
         return ""
 
     text = raw_text.replace("\r\n", "\n").replace("\r", "\n")
-    # Fix common Bentley OCR unit and character typos before collapsing dots.
+    # Fix common Bentley OCR character and unit typos (including glued digits like 53ft-Ib).
     text = text.replace("¡", "l")
+    text = re.sub(r"(\d+)\s*ft[\s-]*[Il1]b\b", r"\1 ft-lb", text)
     text = re.sub(r"\bft[\s-]*[Il1]b\b", "ft-lb", text)
+    text = re.sub(r"(\d+)\s*in[\s-]*[Il1]b\b", r"\1 in-lb", text)
     text = re.sub(r"\bin[\s-]*[Il1]b\b", "in-lb", text)
     text = re.sub(r"\b(\d+)\s+Nm\b", r"\1 Nm", text)
 
@@ -50,11 +73,9 @@ def clean_page_text(raw_text: str) -> str:
         line = _MULTI_SPACE_RE.sub(" ", raw_line).strip()
         if not line:
             continue
-        # Drop pure OCR noise lines (fewer than 2 alphanumeric characters).
         if sum(ch.isalnum() for ch in line) < 2:
             continue
         line = _SPACE_BEFORE_PUNCT_RE.sub(r"\1", line)
-        # Clean stray ": :" or leading ":" left behind by dot runs.
         line = re.sub(r"^:\s*", "", line)
         line = re.sub(r"\s*:\s*:", ":", line)
         if line:
@@ -65,16 +86,18 @@ def clean_page_text(raw_text: str) -> str:
 
 
 def extract_bentley_page(raw_text: str, chapter: str) -> str:
-    """Extract the printed Bentley section-page code (e.g. '113-7'), if present."""
+    """Extract the printed Bentley section-page code (e.g. '230-7'), if present."""
     chapter_num = chapter.split(" ", 1)[0] if chapter else ""
-    matches = _BENTLEY_PAGE_RE.findall(raw_text[:400] + "\n" + raw_text[-300:])
-    for sec, pg in matches:
-        normalized_pg = re.sub(r"\s+", "", pg)
-        if not chapter_num or sec == chapter_num:
-            return f"{sec}-{normalized_pg}"
-    if matches:
-        sec, pg = matches[0]
-        normalized_pg = re.sub(r"\s+", "", pg)
+    if chapter_num:
+        for sec, pg in _BENTLEY_PAGE_RE.findall(raw_text):
+            if sec == chapter_num:
+                normalized_pg = re.sub(r"[ \t]+", "", pg)
+                return f"{sec}-{normalized_pg}"
+
+    edge_matches = _BENTLEY_PAGE_RE.findall(raw_text[:450] + "\n" + raw_text[-350:])
+    if edge_matches:
+        sec, pg = edge_matches[0]
+        normalized_pg = re.sub(r"[ \t]+", "", pg)
         return f"{sec}-{normalized_pg}"
     return ""
 
@@ -129,7 +152,7 @@ def chunk_text(text: str, max_chars: int = 1350, overlap_lines: int = 2) -> List
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
-    """Create SQLite tables and FTS5 index if missing."""
+    """Create SQLite tables, embedding column, and FTS5 index if missing."""
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS manuals (
@@ -148,7 +171,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             bentley_page TEXT NOT NULL,
             chapter TEXT NOT NULL,
             content TEXT NOT NULL,
-            has_torque INTEGER NOT NULL DEFAULT 0
+            has_torque INTEGER NOT NULL DEFAULT 0,
+            embedding BLOB
         );
 
         CREATE INDEX IF NOT EXISTS idx_chunks_pdf_page ON chunks(pdf_page);
@@ -173,14 +197,33 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         END;
         """
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
+    if "embedding" not in cols:
+        conn.execute("ALTER TABLE chunks ADD COLUMN embedding BLOB")
+
+
+def _compute_embeddings(texts: List[str]) -> List[bytes]:
+    """Compute normalized float32 embedding blobs using CPU FastEmbed."""
+    if not texts:
+        return []
+    embedder = get_embedder()
+    blobs: List[bytes] = []
+    for vec in embedder.embed(texts, batch_size=64):
+        arr = np.asarray(vec, dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        if norm > 0.0:
+            arr = arr / norm
+        blobs.append(arr.tobytes())
+    return blobs
 
 
 def ingest_pdf(
     pdf_path: Path,
     db_path: Path = DEFAULT_DB_PATH,
     force: bool = False,
+    with_embeddings: bool = True,
 ) -> Dict[str, int]:
-    """Extract, clean, chunk, and index a PDF manual into SQLite FTS5."""
+    """Extract, clean, chunk, embed, and index a PDF manual into SQLite."""
     pdf_path = pdf_path.resolve()
     if not pdf_path.is_file():
         raise FileNotFoundError(f"Manual PDF not found: {pdf_path}")
@@ -195,12 +238,25 @@ def ingest_pdf(
         (pdf_path.name,),
     ).fetchone()
     if existing and not force:
-        conn.close()
-        return {
-            "pages": int(existing[1]),
-            "chunks": int(existing[2]),
-            "skipped": 1,
-        }
+        if with_embeddings:
+            missing_emb = conn.execute(
+                "SELECT COUNT(*) FROM chunks WHERE manual_id = ? AND embedding IS NULL",
+                (existing[0],),
+            ).fetchone()[0]
+            if missing_emb == 0:
+                conn.close()
+                return {
+                    "pages": int(existing[1]),
+                    "chunks": int(existing[2]),
+                    "skipped": 1,
+                }
+        else:
+            conn.close()
+            return {
+                "pages": int(existing[1]),
+                "chunks": int(existing[2]),
+                "skipped": 1,
+            }
 
     if existing:
         conn.execute("DELETE FROM manuals WHERE id = ?", (existing[0],))
@@ -218,7 +274,9 @@ def ingest_pdf(
     )
     manual_id = cur.lastrowid
 
-    chunk_rows: List[Tuple[int, int, str, str, str, int]] = []
+    chunk_meta: List[Tuple[int, int, str, str, str, int]] = []
+    embed_inputs: List[str] = []
+
     for idx in range(len(doc)):
         pdf_page = idx + 1
         raw = doc[idx].get_text("text")
@@ -229,52 +287,71 @@ def ingest_pdf(
         bentley_page = extract_bentley_page(raw, chapter)
         for chunk in chunk_text(cleaned):
             has_torque = 1 if _TORQUE_SIGNAL_RE.search(chunk) else 0
-            chunk_rows.append(
+            chunk_meta.append(
                 (manual_id, pdf_page, bentley_page, chapter, chunk, has_torque)
             )
+            embed_inputs.append(f"[{chapter} | {bentley_page}]\n{chunk}")
 
+    blobs: List[Optional[bytes]]
+    if with_embeddings and embed_inputs:
+        blobs = _compute_embeddings(embed_inputs)
+    else:
+        blobs = [None] * len(chunk_meta)
+
+    rows = [(*meta, blob) for meta, blob in zip(chunk_meta, blobs)]
     conn.executemany(
         """
-        INSERT INTO chunks(manual_id, pdf_page, bentley_page, chapter, content, has_torque)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO chunks(
+            manual_id, pdf_page, bentley_page, chapter, content, has_torque, embedding
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         """,
-        chunk_rows,
+        rows,
     )
     conn.execute(
         "UPDATE manuals SET chunk_count = ? WHERE id = ?",
-        (len(chunk_rows), manual_id),
+        (len(rows), manual_id),
     )
     conn.commit()
     page_count = len(doc)
     doc.close()
     conn.close()
-    return {"pages": page_count, "chunks": len(chunk_rows), "skipped": 0}
+    return {"pages": page_count, "chunks": len(rows), "skipped": 0}
 
 
 def ensure_manuals_indexed(
     manuals_dir: Path = DEFAULT_MANUALS_DIR,
     db_path: Path = DEFAULT_DB_PATH,
     force: bool = False,
+    with_embeddings: bool = True,
 ) -> List[Dict[str, object]]:
     """Index every PDF found in manuals_dir if not already indexed."""
     if not manuals_dir.exists():
         return []
     results: List[Dict[str, object]] = []
     for pdf_file in sorted(manuals_dir.glob("*.pdf")):
-        stats = ingest_pdf(pdf_file, db_path=db_path, force=force)
+        stats = ingest_pdf(
+            pdf_file, db_path=db_path, force=force, with_embeddings=with_embeddings
+        )
         results.append({"filename": pdf_file.name, **stats})
     return results
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Ingest PDF manuals into SQLite FTS5.")
+    parser = argparse.ArgumentParser(description="Ingest PDF manuals into SQLite.")
     parser.add_argument("--manuals-dir", type=Path, default=DEFAULT_MANUALS_DIR)
     parser.add_argument("--db", type=Path, default=DEFAULT_DB_PATH)
     parser.add_argument("--force", action="store_true", help="Rebuild existing indexes.")
+    parser.add_argument(
+        "--no-embeddings", action="store_true", help="Skip computing vector embeddings."
+    )
     args = parser.parse_args()
 
     results = ensure_manuals_indexed(
-        manuals_dir=args.manuals_dir, db_path=args.db, force=args.force
+        manuals_dir=args.manuals_dir,
+        db_path=args.db,
+        force=args.force,
+        with_embeddings=not args.no_embeddings,
     )
     if not results:
         print(f"No PDF files found in {args.manuals_dir}")
