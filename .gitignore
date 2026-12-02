@@ -12,3 +12,4 @@ frontend/dist/
 .env
 *.sqlite3
 .DS_Store
+manuals/
