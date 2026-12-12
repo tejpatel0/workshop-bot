@@ -1,105 +1,85 @@
-# Workshop Bot
+# Workshop Reference (BMW E36 Manual & Spec Finder)
 
-Local car workshop chat UI + BMW E36 Bentley Factory Service Manual RAG powered by `oMLX` running locally on your Mac.
+Lightweight, 100% offline BMW E36 Bentley Factory Service Manual search tool, chapter browser, torque spec extractor, and shop playbook — **with zero LLM RAM overhead** (~150 MB total RAM).
+
+> Looking for the earlier `oMLX` + `Gemma 4 12B` local chatbot? It is preserved as prior art in [`archive/local-llm-chatbot/`](./archive/local-llm-chatbot/).
 
 ## Architecture Overview
 
-Everything stays 100% local on your machine. The web app, PDF parser, and hybrid search engine run inside a reproducible Docker container (`workshop-bot`), while `oMLX` runs directly on your Mac host to use Apple Silicon's Metal GPU.
-
 ```mermaid
 flowchart LR
-    User["Browser UI (React + Vite) at 127.0.0.1:8001"] -->|"/api/chat, /api/manual/*, /api/notes"| API["Docker Container: workshop-bot (FastAPI + Uvicorn)"]
+    User["Browser UI (React + Vite) at 127.0.0.1:8001"] -->|"/api/manual/*, /api/notes"| API["FastAPI + Uvicorn (Port 8001)"]
 
-    subgraph Container["Docker Container (Python 3.11)"]
-        API --> RAG["Hybrid RAG Engine (rag.py + RRF)"]
+    subgraph Backend["Python Backend (~150 MB RAM, CPU-only)"]
+        API --> RAG["Hybrid Search + Torque Extractor (rag.py + RRF)"]
         API --> PDF["PDF Page Renderer (PyMuPDF)"]
         RAG --> FTS["SQLite FTS5 Keyword Search"]
         RAG --> VEC["FastEmbed Vectors (bge-small-en-v1.5 on CPU)"]
     end
 
-    subgraph Volumes["Local Host Folders (Bind Mounts)"]
-        Manuals["./manuals (Bentley E36 PDF, read-only)"]
+    subgraph Volumes["Local Data Folders"]
+        Manuals["./manuals (Bentley E36 PDF)"]
         Data["./data (manual_index.sqlite3, fastembed_cache, workshop_notes.md)"]
     end
 
-    PDF -.->|"reads pages"| Manuals
+    PDF -.->|"renders 2x PNG pages"| Manuals
     FTS -.->|"reads index"| Data
     VEC -.->|"reads embeddings + model cache"| Data
     API -.->|"reads/writes Shop Notes"| Data
-
-    API -->|"http://host.docker.internal:8000 (Bearer Key)"| OMLX["Host Mac: oMLX Server (Port 8000)"]
-    OMLX -->|"Metal GPU"| Model["Gemma 4 12B (gemma-4-12B-it-oQ4e-mtp)"]
 ```
 
-## How a Question Flows Through the System
+## How Lookups Work
 
 ```mermaid
 sequenceDiagram
     participant Browser as React UI
     participant API as FastAPI Backend
     participant Search as Hybrid Search (FTS5 + FastEmbed)
-    participant OMLX as oMLX (Gemma 4 12B)
+    participant PDF as PyMuPDF
 
-    Browser->>API: POST /api/chat ("bell housing bolt torque?")
+    Browser->>API: GET /api/manual/search?q="bell housing bolts"
     API->>Search: Query SQLite FTS5 + bge-small-en-v1.5 embeddings
-    Search-->>API: Merge via RRF -> Top 4 chunks (e.g. Bentley 230-7, PDF p.227)
-    API->>API: Combine System Prompt + Shop Notes + Manual Excerpts
-    API-->>Browser: SSE event with clickable citation badges
-    API->>OMLX: POST /v1/chat/completions (stream=true)
-    OMLX-->>API: Streamed tokens from local Metal GPU
-    API-->>Browser: Forward streamed markdown response
-    Browser->>API: GET /api/manual/page/227 (on citation click)
-    API-->>Browser: 2x PNG render of original Bentley page
+    Search-->>API: Merge via RRF + extract torque lines (e.g. Bentley 230-7, PDF p.227)
+    API-->>Browser: Instant JSON results with highlighted Nm / ft-lb specs
+    Browser->>API: GET /api/manual/page/227 (on View Page click)
+    API->>PDF: Render PDF page 227 at 2x resolution
+    PDF-->>Browser: PNG image for visual verification
 ```
 
-## Tech Stack (What Each Piece Does)
+## Tech Stack
 
 | Layer | Technology | Role |
 | :--- | :--- | :--- |
-| **Frontend** | React + Vite | Chat interface, **Spec Search** drawer, **Shop Notes** editor, and PDF page modal |
-| **Backend** | Python + FastAPI + Uvicorn | Serves the built UI, keeps `.env` API keys server-side, runs RAG, and proxies `oMLX` |
-| **PDF Processing** | PyMuPDF (`fitz`) | Extracts & cleans Bentley text (collapses dot leaders, fixes OCR units) and renders pages as PNGs |
-| **Keyword Search** | SQLite FTS5 | Sub-10ms exact lookups for engine codes, fault codes, and torque specs |
-| **Semantic Search** | FastEmbed (`BAAI/bge-small-en-v1.5`) | CPU-only embeddings merged with FTS5 via Reciprocal Rank Fusion (RRF) for terminology mismatches |
-| **Local LLM** | `oMLX` + `Gemma 4 12B` | Runs inference locally on Apple Silicon GPU with zero outbound internet traffic |
-| **Packaging** | Docker + Docker Compose | Reproducible multi-stage build binding `./manuals`, `./data`, and `host.docker.internal:8000` |
+| **Frontend** | React + Vite | Spec Search, 50-chapter Bentley TOC browser, Shop Notes editor, PDF page modal |
+| **Backend** | Python + FastAPI + Uvicorn | Serves the built UI, runs hybrid search, renders PDF pages, saves notes |
+| **PDF Processing** | PyMuPDF (`fitz`) | Extracts & cleans Bentley text (collapses dot leaders, fixes OCR units) + renders PNGs |
+| **Keyword Search** | SQLite FTS5 | Sub-10ms exact lookups for engine codes, bolt sizes, and torque specs |
+| **Semantic Search** | FastEmbed (`BAAI/bge-small-en-v1.5`) | CPU-only embeddings merged with FTS5 via Reciprocal Rank Fusion (RRF) |
+| **Packaging** | Native (`./run.sh`) or Docker | Run directly in ~150 MB RAM or reproducibly via `docker-compose` |
 
-## Prerequisites
+## Quick Start
 
-- `oMLX` running on the host at port `8000` (configured in `.env`)
-- Docker Desktop / Docker Compose (recommended) **or** Python 3.9+ & Node.js
-
-## Quick Start (Docker — Recommended)
-
-1. Configure your `.env` (set `OMLX_API_KEY` if your `oMLX` server requires auth):
-   ```bash
-   cp .env.example .env
-   ```
-2. Put your manual PDF(s) in `manuals/` (gitignored):
-   ```bash
-   mkdir -p manuals
-   cp ~/Downloads/Bentley_BMW_3-Series_Service_Manual_\(e36\).pdf manuals/
-   ```
-3. Build and start the container:
-   ```bash
-   docker-compose up -d --build
-   ```
-4. Open `http://127.0.0.1:8001` in your browser.
-
-On first startup, the backend automatically cleans, embeds, and indexes any PDFs in `manuals/` into `data/manual_index.sqlite3` so subsequent restarts are instant. Persistent **Shop Notes** are saved in `data/workshop_notes.md`.
-
-## Local Development (Without Docker)
+### Option 1: Native Mac (Lowest RAM — No Docker VM)
 
 ```bash
-# Backend + unit tests
-cd backend
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/pytest -v
-.venv/bin/uvicorn app:app --reload --port 8001
+# One-time setup (if not already installed)
+cd backend && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && cd ..
+cd frontend && npm install && npm run build && cd ..
 
-# Frontend dev server (in another terminal)
-cd frontend
-npm install
-npm run dev
+# Start on http://127.0.0.1:8001
+./run.sh
+```
+
+### Option 2: Docker Compose
+
+```bash
+docker-compose up -d --build
+```
+
+Then open `http://127.0.0.1:8001` in your browser. Place any manual PDF(s) in `manuals/` (gitignored); they are automatically indexed into `data/manual_index.sqlite3` on startup.
+
+## Running Tests
+
+```bash
+cd backend && .venv/bin/pytest -v
 ```
