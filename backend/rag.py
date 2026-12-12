@@ -195,7 +195,7 @@ def _semantic_search(
     if q_norm > 0.0:
         q_arr = q_arr / q_norm
 
-    scores = matrix.astype(np.float64) @ q_arr.astype(np.float64)
+    scores = np.sum(matrix * q_arr, axis=1)
     k = min(top_k, len(ids))
     top_indices = np.argpartition(scores, -k)[-k:]
     sorted_indices = top_indices[np.argsort(scores[top_indices])[::-1]]
@@ -239,10 +239,95 @@ def get_manual_status(db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
         conn.close()
 
 
+def extract_torque_lines(content: str, max_lines: int = 18) -> List[str]:
+    """Pull torque spec lines and immediate component headings from chunk text."""
+    lines = [line.strip() for line in content.split("\n") if line.strip()]
+    unit_re = re.compile(
+        r"(?:\b\d+(?:[.,-]\d+)*\s*(?:nm|ft-lb|in-lb)\b|\+\s*\d+°|stage\s+[123])",
+        re.IGNORECASE,
+    )
+    ignore_prev_re = re.compile(r"(?:following|follows|below):?$", re.IGNORECASE)
+    selected: List[str] = []
+    seen: Set[str] = set()
+
+    for idx, line in enumerate(lines):
+        if not unit_re.search(line):
+            continue
+        if idx > 0:
+            prev = lines[idx - 1].lstrip('" ').strip()
+            if (
+                prev
+                and prev not in seen
+                and not unit_re.search(prev)
+                and not ignore_prev_re.search(prev)
+                and len(prev) < 90
+                and (
+                    "tightening" in prev.lower()
+                    or '"' in lines[idx - 1]
+                    or prev.lower().startswith("m")
+                    or "bolt" in prev.lower()
+                    or "nut" in prev.lower()
+                    or "plug" in prev.lower()
+                    or "to " in prev.lower()
+                )
+            ):
+                seen.add(prev)
+                selected.append(prev)
+        clean_line = line.lstrip('" ').strip()
+        if clean_line not in seen:
+            seen.add(clean_line)
+            selected.append(clean_line)
+        if len(selected) >= max_lines:
+            break
+    return selected
+
+
+def list_chapters(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
+    """Return TOC chapters with page ranges and indexed chunk counts."""
+    if not db_path.is_file():
+        return []
+    conn = sqlite3.connect(str(db_path))
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                ch.id,
+                ch.title,
+                ch.start_page,
+                ch.end_page,
+                COUNT(c.id) AS chunk_count,
+                COALESCE(SUM(c.has_torque), 0) AS torque_chunks
+            FROM chapters ch
+            LEFT JOIN chunks c
+                ON c.manual_id = ch.manual_id
+               AND c.pdf_page BETWEEN ch.start_page AND ch.end_page
+            GROUP BY ch.id, ch.title, ch.start_page, ch.end_page
+            ORDER BY ch.start_page, ch.id
+            """
+        ).fetchall()
+        return [
+            {
+                "id": int(r[0]),
+                "title": r[1],
+                "start_page": int(r[2]),
+                "end_page": int(r[3]),
+                "chunk_count": int(r[4]),
+                "torque_chunks": int(r[5]),
+            }
+            for r in rows
+        ]
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+
 def search_manual(
     query: str,
-    limit: int = 5,
+    limit: int = 8,
     vehicle_filter: Optional[str] = None,
+    chapter_filter: Optional[str] = None,
+    torque_only: bool = False,
     db_path: Path = DEFAULT_DB_PATH,
     max_chars: int = MAX_RAG_CHARS,
     use_semantic: bool = True,
@@ -321,10 +406,15 @@ def search_manual(
     ]
 
     rrf_k = 40.0
+    chapter_filter_lower = chapter_filter.strip().lower() if chapter_filter else ""
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for cid, (pdf_page, bentley_page, chapter, content, has_torque) in candidates.items():
-        haystack = f"{chapter}\n{content}".lower()
+        if torque_only and not has_torque:
+            continue
         chapter_lower = chapter.lower()
+        if chapter_filter_lower and chapter_filter_lower not in chapter_lower:
+            continue
+        haystack = f"{chapter}\n{content}".lower()
 
         rrf = 0.0
         if cid in fts_ranks:
@@ -359,6 +449,7 @@ def search_manual(
                     "chapter": chapter,
                     "content": content,
                     "has_torque": bool(has_torque),
+                    "torque_lines": extract_torque_lines(content),
                     "semantic": round(vec_sims.get(cid, 0.0), 3),
                     "score": round(score, 4),
                 },
@@ -400,45 +491,3 @@ def save_shop_notes(content: str, notes_path: Path = DEFAULT_NOTES_PATH) -> str:
     notes_path.write_text(content, encoding="utf-8")
     return content
 
-
-def build_rag_system_prompt(
-    base_prompt: Optional[str],
-    hits: List[Dict[str, Any]],
-    vehicle_filter: Optional[str] = None,
-    shop_notes: Optional[str] = None,
-) -> str:
-    """Combine workshop guidance, persistent shop notes, and manual citations."""
-    sections: List[str] = []
-    if base_prompt and base_prompt.strip():
-        sections.append(base_prompt.strip())
-
-    if vehicle_filter and vehicle_filter.strip():
-        sections.append(f"Target vehicle/engine variant: {vehicle_filter.strip()}.")
-
-    if shop_notes and shop_notes.strip():
-        sections.append("=== GARAGE SHOP NOTES ===\n" + shop_notes.strip())
-
-    guidance_rules = (
-        "Response style & accuracy rules:\n"
-        "1. Distinguish clearly between **Factory Manual Specs** (from the Bentley excerpts below, with page citations like 'Bentley 230-7, PDF p.227') "
-        "and **General BMW / Workshop Guidance** (your own mechanical knowledge about E36s, socket/tool sizes, troubleshooting order, and safety).\n"
-        "2. Never invent a factory torque number or claim it came from the manual if it is missing from the excerpts below; "
-        "instead, note that the specific number wasn't in the retrieved pages while still giving helpful general BMW/shop guidance."
-    )
-    sections.append(guidance_rules)
-
-    if hits:
-        excerpt_blocks = []
-        for hit in hits:
-            header = f"[Bentley {hit['bentley_page']} | PDF p.{hit['pdf_page']} | {hit['chapter']}]"
-            excerpt_blocks.append(f"{header}\n{hit['content']}")
-
-        sections.append(
-            "=== BENTLEY E36 MANUAL EXCERPTS ===\n" + "\n\n---\n\n".join(excerpt_blocks)
-        )
-    else:
-        sections.append(
-            "No matching Bentley E36 excerpts were retrieved for this turn; rely on general BMW/workshop guidance and advise checking the manual for exact factory torque figures."
-        )
-
-    return "\n\n".join(sections)

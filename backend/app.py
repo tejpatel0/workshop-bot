@@ -1,58 +1,30 @@
 from __future__ import annotations
 
-import json
-import os
 import sqlite3
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Dict, List, Optional
 
 import fitz
-import httpx
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from ingest import DEFAULT_DB_PATH, DEFAULT_MANUALS_DIR, ensure_manuals_indexed
 from rag import (
     DEFAULT_NOTES_PATH,
-    build_rag_system_prompt,
+    extract_torque_lines,
     get_manual_status,
+    list_chapters,
     load_shop_notes,
     save_shop_notes,
     search_manual,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-load_dotenv(ROOT_DIR / ".env")
-
-OMLX_BASE_URL = os.getenv("OMLX_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
-OMLX_API_KEY = os.getenv("OMLX_API_KEY", "").strip()
-OMLX_DEFAULT_MODEL = os.getenv("OMLX_DEFAULT_MODEL", "gemma-4-12B-it-oQ4e-mtp")
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"
-
-
-class ChatMessage(BaseModel):
-    """Single chat turn sent by the frontend."""
-
-    role: str
-    content: str
-
-
-class ChatRequest(BaseModel):
-    """Payload accepted by POST /api/chat."""
-
-    model: Optional[str] = None
-    messages: List[ChatMessage]
-    system_prompt: Optional[str] = None
-    temperature: float = Field(default=0.4, ge=0.0, le=2.0)
-    max_tokens: Optional[int] = Field(default=2048, ge=1, le=32768)
-    stream: bool = True
-    use_manual: bool = True
-    vehicle_filter: Optional[str] = None
 
 
 class ShopNotesPayload(BaseModel):
@@ -68,7 +40,7 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(title="Workshop Chat API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="Workshop Reference API", version="0.3.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -79,45 +51,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-def _omlx_headers() -> Dict[str, str]:
-    """Build headers for upstream oMLX requests."""
-    headers = {"Content-Type": "application/json"}
-    if OMLX_API_KEY:
-        headers["Authorization"] = f"Bearer {OMLX_API_KEY}"
-    return headers
-
-
-def _build_upstream_messages(
-    messages: List[ChatMessage], system_prompt: Optional[str]
-) -> List[Dict[str, str]]:
-    """Prepend an optional system prompt to the conversation history."""
-    payload: List[Dict[str, str]] = []
-    if system_prompt and system_prompt.strip():
-        payload.append({"role": "system", "content": system_prompt.strip()})
-    for msg in messages:
-        payload.append({"role": msg.role, "content": msg.content})
-    return payload
-
-
-def _create_http_client(timeout: Optional[float] = 10.0) -> httpx.AsyncClient:
-    """Create an async HTTP client configured for oMLX."""
-    return httpx.AsyncClient(base_url=OMLX_BASE_URL, timeout=timeout)
-
-
-def _format_sources(hits: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Convert retrieved RAG chunks into compact UI citation metadata."""
-    return [
-        {
-            "pdf_page": h["pdf_page"],
-            "bentley_page": h["bentley_page"],
-            "chapter": h["chapter"],
-            "has_torque": h["has_torque"],
-            "snippet": h["content"][:320],
-        }
-        for h in hits
-    ]
 
 
 def _resolve_manual_pdf_path(manual_id: Optional[int] = None) -> Optional[Path]:
@@ -151,48 +84,14 @@ def _resolve_manual_pdf_path(manual_id: Optional[int] = None) -> Optional[Path]:
 
 @app.get("/api/health")
 async def health() -> Dict[str, Any]:
-    """Report backend readiness and whether the upstream oMLX server responds."""
-    try:
-        async with _create_http_client(timeout=3.0) as client:
-            resp = await client.get("/v1/models", headers=_omlx_headers())
-        return {
-            "status": "ok",
-            "omlx_reachable": resp.status_code == 200,
-            "omlx_auth_required": resp.status_code == 401,
-            "omlx_status_code": resp.status_code,
-            "omlx_base_url": OMLX_BASE_URL,
-        }
-    except httpx.HTTPError as exc:
-        return {
-            "status": "ok",
-            "omlx_reachable": False,
-            "omlx_error": str(exc),
-            "omlx_base_url": OMLX_BASE_URL,
-        }
-
-
-@app.get("/api/models")
-async def list_models() -> Dict[str, Any]:
-    """Fetch available models from the local oMLX server."""
-    try:
-        async with _create_http_client(timeout=5.0) as client:
-            resp = await client.get("/v1/models", headers=_omlx_headers())
-    except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=503, detail=f"Cannot reach oMLX at {OMLX_BASE_URL}: {exc}"
-        ) from exc
-
-    if resp.status_code != 200:
-        raise HTTPException(
-            status_code=resp.status_code,
-            detail=f"oMLX returned {resp.status_code}: {resp.text}",
-        )
-
-    data = resp.json()
-    models = [item.get("id") for item in data.get("data", []) if item.get("id")]
+    """Report backend readiness and local manual index status."""
+    status = get_manual_status(db_path=DEFAULT_DB_PATH)
     return {
-        "models": models,
-        "default_model": OMLX_DEFAULT_MODEL,
+        "status": "ok",
+        "mode": "offline-reference",
+        "indexed": status["indexed"],
+        "total_chunks": status["total_chunks"],
+        "has_embeddings": status["has_embeddings"],
     }
 
 
@@ -202,19 +101,84 @@ async def manual_status() -> Dict[str, Any]:
     return get_manual_status(db_path=DEFAULT_DB_PATH)
 
 
+@app.get("/api/manual/chapters")
+async def manual_chapters() -> Dict[str, Any]:
+    """Return all indexed TOC chapters with page ranges and torque counts."""
+    return {"chapters": list_chapters(db_path=DEFAULT_DB_PATH)}
+
+
+@app.get("/api/manual/chapter/{chapter_id}")
+async def manual_chapter_detail(
+    chapter_id: int,
+    torque_only: bool = Query(default=False),
+) -> Dict[str, Any]:
+    """Return pages/chunks belonging to a specific TOC chapter."""
+    if not DEFAULT_DB_PATH.is_file():
+        raise HTTPException(status_code=404, detail="Manual index not found")
+
+    conn = sqlite3.connect(str(DEFAULT_DB_PATH))
+    try:
+        chap = conn.execute(
+            "SELECT id, manual_id, title, start_page, end_page FROM chapters WHERE id = ?",
+            (chapter_id,),
+        ).fetchone()
+        if not chap:
+            raise HTTPException(status_code=404, detail="Chapter not found")
+
+        sql = """
+            SELECT id, pdf_page, bentley_page, chapter, content, has_torque
+            FROM chunks
+            WHERE manual_id = ?
+              AND pdf_page BETWEEN ? AND ?
+        """
+        params: List[Any] = [chap[1], chap[3], chap[4]]
+        if torque_only:
+            sql += " AND has_torque = 1"
+        sql += " ORDER BY pdf_page, id"
+        rows = conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+    results = [
+        {
+            "id": int(r[0]),
+            "pdf_page": int(r[1]),
+            "bentley_page": r[2] or f"p.{r[1]}",
+            "chapter": r[3],
+            "content": r[4],
+            "has_torque": bool(r[5]),
+            "torque_lines": extract_torque_lines(r[4]),
+        }
+        for r in rows
+    ]
+    return {
+        "chapter": {
+            "id": int(chap[0]),
+            "title": chap[2],
+            "start_page": int(chap[3]),
+            "end_page": int(chap[4]),
+        },
+        "results": results,
+    }
+
+
 @app.get("/api/manual/search")
 async def manual_search(
     q: str = Query(..., min_length=1),
     vehicle: Optional[str] = Query(default=None),
-    limit: int = Query(default=8, ge=1, le=20),
+    chapter: Optional[str] = Query(default=None),
+    torque_only: bool = Query(default=False),
+    limit: int = Query(default=10, ge=1, le=25),
 ) -> Dict[str, Any]:
-    """Fast direct FTS5 search over indexed service manuals."""
+    """Fast hybrid FTS5 + vector search over indexed service manuals."""
     results = search_manual(
         query=q,
         limit=limit,
         vehicle_filter=vehicle,
+        chapter_filter=chapter,
+        torque_only=torque_only,
         db_path=DEFAULT_DB_PATH,
-        max_chars=16000,
+        max_chars=20000,
     )
     return {"query": q, "results": results}
 
@@ -259,119 +223,6 @@ async def update_notes(body: ShopNotesPayload) -> Dict[str, str]:
     """Save updated garage / BMW shop playbook notes."""
     saved = save_shop_notes(body.content, DEFAULT_NOTES_PATH)
     return {"status": "saved", "content": saved}
-
-
-@app.post("/api/chat")
-async def chat(body: ChatRequest, request: Request) -> Any:
-    """Proxy chat completions to oMLX with optional Bentley RAG grounding."""
-    if not body.messages:
-        raise HTTPException(status_code=400, detail="messages must not be empty")
-
-    shop_notes = load_shop_notes(DEFAULT_NOTES_PATH)
-    hits: List[Dict[str, Any]] = []
-    if body.use_manual:
-        last_user = next(
-            (m.content for m in reversed(body.messages) if m.role == "user"), ""
-        )
-        if last_user.strip():
-            hits = search_manual(
-                query=last_user,
-                limit=4,
-                vehicle_filter=body.vehicle_filter,
-                db_path=DEFAULT_DB_PATH,
-            )
-        effective_system = build_rag_system_prompt(
-            body.system_prompt,
-            hits,
-            vehicle_filter=body.vehicle_filter,
-            shop_notes=shop_notes,
-        )
-    else:
-        effective_system = build_rag_system_prompt(
-            body.system_prompt,
-            [],
-            vehicle_filter=body.vehicle_filter,
-            shop_notes=shop_notes,
-        )
-
-    sources = _format_sources(hits)
-    upstream_payload: Dict[str, Any] = {
-        "model": body.model or OMLX_DEFAULT_MODEL,
-        "messages": _build_upstream_messages(body.messages, effective_system),
-        "temperature": body.temperature,
-        "stream": body.stream,
-    }
-    if body.max_tokens is not None:
-        upstream_payload["max_tokens"] = body.max_tokens
-
-    if body.stream:
-        timeout = httpx.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
-        client = _create_http_client(timeout=timeout)
-        try:
-            stream_ctx = client.stream(
-                "POST",
-                "/v1/chat/completions",
-                headers=_omlx_headers(),
-                json=upstream_payload,
-            )
-            upstream_resp = await stream_ctx.__aenter__()
-        except httpx.HTTPError as exc:
-            await client.aclose()
-            raise HTTPException(
-                status_code=503, detail=f"Cannot reach oMLX at {OMLX_BASE_URL}: {exc}"
-            ) from exc
-
-        if upstream_resp.status_code != 200:
-            err_bytes = await upstream_resp.aread()
-            await stream_ctx.__aexit__(None, None, None)
-            await client.aclose()
-            raise HTTPException(
-                status_code=upstream_resp.status_code,
-                detail=f"oMLX error: {err_bytes.decode('utf-8', errors='replace')}",
-            )
-
-        async def event_generator() -> AsyncIterator[bytes]:
-            try:
-                if sources:
-                    yield f"data: {json.dumps({'sources': sources})}\n\n".encode("utf-8")
-                async for chunk in upstream_resp.aiter_bytes():
-                    if await request.is_disconnected():
-                        break
-                    if chunk:
-                        yield chunk
-            finally:
-                await stream_ctx.__aexit__(None, None, None)
-                await client.aclose()
-
-        return StreamingResponse(
-            event_generator(),
-            media_type="text/event-stream",
-            headers={
-                "Cache-Control": "no-cache",
-                "X-Accel-Buffering": "no",
-            },
-        )
-
-    try:
-        async with _create_http_client(timeout=120.0) as client:
-            resp = await client.post(
-                "/v1/chat/completions",
-                headers=_omlx_headers(),
-                json=upstream_payload,
-            )
-    except httpx.HTTPError as exc:
-        raise HTTPException(
-            status_code=503, detail=f"Cannot reach oMLX at {OMLX_BASE_URL}: {exc}"
-        ) from exc
-
-    if resp.status_code != 200:
-        raise HTTPException(
-            status_code=resp.status_code,
-            detail=f"oMLX error: {resp.text}",
-        )
-    data = resp.json()
-    data["sources"] = sources
-    return data
 
 
 if FRONTEND_DIST.exists():

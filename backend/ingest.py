@@ -177,6 +177,14 @@ def _init_schema(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_chunks_pdf_page ON chunks(pdf_page);
 
+        CREATE TABLE IF NOT EXISTS chapters (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            manual_id INTEGER NOT NULL REFERENCES manuals(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            start_page INTEGER NOT NULL,
+            end_page INTEGER NOT NULL
+        );
+
         CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
             chapter,
             bentley_page,
@@ -200,6 +208,41 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(chunks)").fetchall()}
     if "embedding" not in cols:
         conn.execute("ALTER TABLE chunks ADD COLUMN embedding BLOB")
+
+
+def _extract_chapter_ranges(doc: fitz.Document) -> List[Tuple[str, int, int]]:
+    """Build ordered (title, start_page, end_page) tuples from the PDF TOC."""
+    toc = doc.get_toc()
+    starts: List[Tuple[int, str]] = []
+    for level, title, page_num in toc:
+        if level == 1 and page_num >= 1:
+            clean_title = re.sub(r"\s+", " ", title).strip()
+            starts.append((page_num, clean_title))
+    starts.sort(key=lambda item: item[0])
+
+    total_pages = len(doc)
+    ranges: List[Tuple[str, int, int]] = []
+    for i, (start_page, title) in enumerate(starts):
+        next_start = starts[i + 1][0] if i + 1 < len(starts) else total_pages + 1
+        end_page = max(start_page, next_start - 1)
+        ranges.append((title, start_page, end_page))
+    return ranges
+
+
+def _populate_chapters(
+    conn: sqlite3.Connection, manual_id: int, doc: fitz.Document
+) -> None:
+    """Populate the chapters table for a manual from its PDF TOC."""
+    conn.execute("DELETE FROM chapters WHERE manual_id = ?", (manual_id,))
+    ranges = _extract_chapter_ranges(doc)
+    if ranges:
+        conn.executemany(
+            """
+            INSERT INTO chapters(manual_id, title, start_page, end_page)
+            VALUES (?, ?, ?, ?)
+            """,
+            [(manual_id, title, start, end) for title, start, end in ranges],
+        )
 
 
 def _compute_embeddings(texts: List[str]) -> List[bytes]:
@@ -238,6 +281,14 @@ def ingest_pdf(
         (pdf_path.name,),
     ).fetchone()
     if existing and not force:
+        chap_count = conn.execute(
+            "SELECT COUNT(*) FROM chapters WHERE manual_id = ?", (existing[0],)
+        ).fetchone()[0]
+        if chap_count == 0:
+            doc = fitz.open(str(pdf_path))
+            _populate_chapters(conn, existing[0], doc)
+            doc.close()
+            conn.commit()
         if with_embeddings:
             missing_emb = conn.execute(
                 "SELECT COUNT(*) FROM chunks WHERE manual_id = ? AND embedding IS NULL",
@@ -312,6 +363,7 @@ def ingest_pdf(
         "UPDATE manuals SET chunk_count = ? WHERE id = ?",
         (len(rows), manual_id),
     )
+    _populate_chapters(conn, manual_id, doc)
     conn.commit()
     page_count = len(doc)
     doc.close()
